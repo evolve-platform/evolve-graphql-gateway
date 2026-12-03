@@ -11,6 +11,7 @@ use hive_router::{
 };
 
 mod config_template;
+mod webhook_routes;
 
 configure_global_allocator!();
 
@@ -38,7 +39,10 @@ async fn main() -> Result<(), RouterInitError> {
     }
 
     router_entrypoint(
+        // Registration order is hook order: a webhook delivery is answered
+        // before the token plugin, or anything else, sees it.
         PluginRegistry::new()
+            .register::<webhook_routes::WebhookRoutesPlugin>()
             .register::<hive_router_federated_token::plugin::FederatedTokenPlugin>(),
     )
     .await

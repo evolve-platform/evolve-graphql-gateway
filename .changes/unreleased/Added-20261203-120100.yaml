@@ -1,0 +1,3 @@
+kind: Added
+body: 'X-StoreContext-Country, X-StoreContext-Preview, X-RateLimit-Bypass and X-Search-User-Token are now propagated to subgraphs.'
+time: 2026-12-03T12:01:00.000000+01:00
