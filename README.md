@@ -301,6 +301,18 @@ To rotate keys, add a second key with a new id to the config — the first key i
 each list signs new tokens while the rest still verify existing ones. The standard
 config declares one of each; rotation needs your own config file.
 
+### Webhook routes
+
+| Variable                | Default   | Notes                                                                 |
+| ----------------------- | --------- | --------------------------------------------------------------------- |
+| `WEBHOOK_ROUTES`        | `[]`      | JSON array string of `{"path_prefix","origin"}`; empty forwards nothing |
+| `WEBHOOK_MAX_BODY_SIZE` | `2097152` | Bytes; a larger body gets a `413` without reaching the upstream        |
+| `WEBHOOK_TIMEOUT`       | `30s`     | Upstream timeout; exceeding it gets a `504`                            |
+
+```sh
+WEBHOOK_ROUTES='[{"path_prefix":"/webhooks/contentful","origin":"https://content.internal"}]'
+```
+
 ### Hive Router built-ins
 
 Applied by the router itself, after the config is parsed:
@@ -313,7 +325,8 @@ Applied by the router itself, after the config is parsed:
 
 - **CORS** with credentials and an explicit origin allowlist.
 - **Header propagation** to subgraphs: `X-StoreContext-StoreKey` / `-Locale` /
-  `-Currency` verbatim, and `X-Forwarded-For` renamed to `X-Client-IP` with a
+  `-Currency` / `-Country` / `-Preview`, `X-RateLimit-Bypass` and
+  `X-Search-User-Token` verbatim, and `X-Forwarded-For` renamed to `X-Client-IP` with a
   `127.0.0.1` default (subgraphs reject an empty `X-Client-IP`).
 - **Subgraph URL rewriting**, off unless `SUBGRAPH_URL_EXPRESSION` is set.
 - **Persisted documents** against the Hive CDN, with a bypass-secret escape hatch.
@@ -322,9 +335,32 @@ Applied by the router itself, after the config is parsed:
   `Accept-Encoding` for responses of 1 KiB and up; compressed request bodies
   are accepted too. Built into Hive Router — no reverse proxy needed.
 - **Hive Console usage reporting**, off unless `HIVE_USAGE_REPORTING_ENABLED=true`.
+- **`webhook_routes`** — webhook forwarding, off until `WEBHOOK_ROUTES` names a route; below.
 - **`federated_token`** — the auth plugin, below.
 
 Anything else, bring your own config.
+
+## The `webhook_routes` plugin
+
+Forwards webhook deliveries (a CMS publish, a payment notification) to the
+service that verifies and handles them, so a provider only ever needs the
+gateway's public host. A request is forwarded when its path is a route's
+`path_prefix` or lies below it:
+
+- **POST only**; any other method gets a `405`.
+- **Unchanged** — the full original path and query string, the headers (minus
+  hop-by-hop ones) and the raw body bytes arrive upstream as sent, so a
+  signature such as Contentful's `x-contentful-signature` verifies in the
+  service. The gateway checks no signature itself.
+- **Outside GraphQL** — no persisted-document check, no federated-token
+  handling; the upstream's status, headers and body come back as they are.
+- **Traced** like any other request: the incoming trace context is continued
+  and the gateway's span is propagated upstream.
+- An unreachable upstream gets a `502`, a timed-out one a `504`.
+
+The longest matching prefix wins. A prefix may not be `/` or overlap the
+GraphQL endpoint, and an origin is a scheme and host only; the router refuses
+to start otherwise. The plugin lives in this crate, in `src/webhook_routes`.
 
 ## The `federated_token` plugin
 

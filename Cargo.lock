@@ -1707,8 +1707,14 @@ dependencies = [
 name = "evolve-gateway"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "hive-router",
  "hive-router-federated-token",
+ "hmac",
+ "reqwest 0.12.28",
+ "serde",
+ "sha2",
+ "tracing-opentelemetry",
 ]
 
 [[package]]

@@ -29,6 +29,18 @@ hive-router = { git = "https://github.com/graphql-hive/router", tag = "hive-rout
 # hive-router version above).
 hive-router-federated-token = { git = "https://github.com/evolve-platform/hive-router-federated-token", tag = "v0.2.1" }
 
+# Same versions and features as hive-router's own, so the webhook proxy adds no
+# second HTTP client or OpenTelemetry bridge to the build.
+reqwest = { version = "0.12.23", default-features = false, features = ["http2", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+tracing-opentelemetry = "0.33.0"
+
+[dev-dependencies]
+# The versions hive-router already builds, so the tests add no crates of their own.
+hex = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+
 [profile.release]
 # The image ships one binary and pulls in the whole router; trading build time
 # for a smaller, faster artifact is worth it here.

@@ -111,6 +111,7 @@ jobs:
             -e FEDERATED_TOKEN_SIGN_KEY_1='dev-only-sign-key-00000000000000' \
             -e FEDERATED_TOKEN_COOKIE_SECURE=false \
             -e SUPERGRAPH_FILE_PATH=/supergraph.graphql \
+            -e WEBHOOK_ROUTES='[{"path_prefix":"/webhooks/test","origin":"http://127.0.0.1:9"}]' \
             -v "$PWD/examples/supergraph.graphql:/supergraph.graphql:ro" \
             evolve-gateway:ci
 
@@ -139,6 +140,13 @@ jobs:
           # The plugin is compiled in, not loaded at runtime — assert it actually
           # registered, so a bad config silently disabling it fails the build.
           grep -q 'plugin successfully enabled.*"plugin_name":"federated_token"' /tmp/gw.log
+          grep -q 'plugin successfully enabled.*"plugin_name":"webhook_routes"' /tmp/gw.log
+
+          # A webhook route is forwarded outside the GraphQL pipeline: nothing
+          # listens on its origin, so the gateway itself answers 502.
+          curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            http://127.0.0.1:4000/webhooks/test/delivery -d '{}' >/tmp/webhook-status.txt
+          grep -qx 502 /tmp/webhook-status.txt
 
           # Credentialed CORS preflight must be answered for the configured origin.
           curl -fsS -X OPTIONS http://127.0.0.1:4000/graphql \
