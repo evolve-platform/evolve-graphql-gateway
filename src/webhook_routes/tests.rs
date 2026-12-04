@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use axum::{body::Body, http::Request, response::Response as AxumResponse};
-use e2e::testkit::{Started, TestRouter, TestRouterBuilder};
-use hive_router::ntex;
+use hive_router::ntex::{
+    self,
+    util::Bytes,
+    web::{self, test, App, HttpRequest as UpstreamRequest, HttpResponse},
+};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -30,7 +32,7 @@ impl Received {
 /// A service standing in for the subgraph a webhook belongs to. It records
 /// every request and answers with the status named in `x-respond-status`.
 struct Upstream {
-    origin: String,
+    server: test::TestServer,
     received: Arc<Mutex<Vec<Received>>>,
 }
 
@@ -38,27 +40,18 @@ impl Upstream {
     fn start() -> Self {
         let received = Arc::new(Mutex::new(Vec::new()));
         let recorder = received.clone();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-
-        // Its own runtime, so it serves independently of the router's.
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    let app = axum::Router::new().fallback(move |request: Request<Body>| {
-                        let recorder = recorder.clone();
-                        async move { record(recorder, request).await }
-                    });
-                    axum::serve(listener, app).await.unwrap();
-                });
+        let server = test::server(async move |_| {
+            let recorder = recorder.clone();
+            App::new().default_service(web::to(move |request: UpstreamRequest, body: Bytes| {
+                let recorder = recorder.clone();
+                async move { record(&recorder, &request, &body) }
+            }))
         });
+        Self { server, received }
+    }
 
-        Self { origin, received }
+    fn origin(&self) -> String {
+        format!("http://{}", self.server.addr())
     }
 
     fn received(&self) -> Vec<Received> {
@@ -76,25 +69,20 @@ impl Upstream {
     }
 }
 
-async fn record(recorder: Arc<Mutex<Vec<Received>>>, request: Request<Body>) -> AxumResponse {
-    let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .unwrap()
-        .to_vec();
+fn record(
+    recorder: &Mutex<Vec<Received>>,
+    request: &UpstreamRequest,
+    body: &Bytes,
+) -> HttpResponse {
     let received = Received {
-        method: parts.method.to_string(),
-        path_and_query: parts
-            .uri
-            .path_and_query()
-            .map(|value| value.as_str().to_string())
-            .unwrap_or_default(),
-        headers: parts
-            .headers
+        method: request.method().to_string(),
+        path_and_query: request.uri().path_and_query().to_string(),
+        headers: request
+            .headers()
             .iter()
             .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
             .collect(),
-        body,
+        body: body.to_vec(),
     };
 
     let status = received
@@ -107,96 +95,96 @@ async fn record(recorder: Arc<Mutex<Vec<Received>>>, request: Request<Body>) -> 
     };
     recorder.lock().unwrap().push(received);
 
-    AxumResponse::builder()
-        .status(status)
-        .header("content-type", "application/json")
+    HttpResponse::builder(StatusCode::from_u16(status).unwrap())
+        .content_type("application/json")
         .header("x-upstream", "yes")
         .header("x-signature-verified", verified)
-        .body(Body::from(format!(r#"{{"upstream":{status}}}"#)))
-        .unwrap()
+        .body(format!(r#"{{"upstream":{status}}}"#))
 }
 
-const SUPERGRAPH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/supergraph.graphql");
+/// The plugin as `on_plugin_init` builds it, with the router's default
+/// telemetry: no span is reported, so trace headers pass through.
+fn plugin(origin: &str) -> WebhookRoutesPlugin {
+    // The router installs the TLS crypto provider at startup, before any plugin.
+    static CRYPTO: std::sync::Once = std::sync::Once::new();
+    CRYPTO.call_once(hive_router::init_rustls_crypto_provider);
 
-async fn router_for(origin: &str, manifest: &tempfile::NamedTempFile) -> TestRouter<Started> {
-    router_with(origin, manifest, "").build().start().await
+    WebhookRoutesPlugin::new(
+        WebhookRoutesConfig {
+            routes: vec![
+                route("/webhooks/contentful", origin),
+                route("/webhooks/payments/", origin),
+            ],
+            max_body_size: 1024,
+            timeout: Duration::from_secs(2),
+        },
+        "/graphql",
+        &TracingPropagationConfig::default(),
+        &LoggingConfig::default(),
+        None,
+    )
+    .unwrap()
 }
 
-/// The router with the plugin registered, and persisted documents required so
-/// a request that reached the GraphQL pipeline would be refused.
-fn router_with(
-    origin: &str,
-    manifest: &tempfile::NamedTempFile,
-    telemetry: &str,
-) -> TestRouterBuilder {
-    TestRouter::builder()
-        .inline_config(format!(
-            r#"
-supergraph:
-  source: file
-  path: "{SUPERGRAPH}"
-persisted_documents:
-  enabled: true
-  require_id: true
-  storage:
-    type: file
-    path: "{manifest}"
-{telemetry}
-plugins:
-  webhook_routes:
-    enabled: true
-    config:
-      max_body_size: 1024
-      timeout: 2s
-      routes:
-        - path_prefix: /webhooks/contentful
-          origin: "{origin}"
-        - path_prefix: /webhooks/payments/
-          origin: "{origin}"
-"#,
-            manifest = manifest.path().display(),
-        ))
-        .register_plugin::<WebhookRoutesPlugin>()
+/// What the router's request hook does with a request: `None` when no route
+/// matches and the request proceeds to the rest of the router.
+async fn deliver(plugin: &WebhookRoutesPlugin, request: test::TestRequest) -> Option<Delivered> {
+    let (request, body, ()) = request.to_http_parts();
+    let route = plugin.route_for(request.path())?;
+    let response = plugin.handle(route, &request, body).await;
+    let headers = response.headers().clone();
+    let status = response.status();
+    let body = test::read_body(response).await;
+    Some(Delivered {
+        status,
+        headers,
+        body: String::from_utf8(body.to_vec()).unwrap(),
+    })
 }
 
-fn manifest() -> tempfile::NamedTempFile {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), r#"{"sha256:abc":"{ __typename }"}"#).unwrap();
-    file
+struct Delivered {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
 }
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
+impl Delivered {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(|value| value.to_str().unwrap())
+    }
+}
+
+fn post(uri: &str) -> test::TestRequest {
+    test::TestRequest::with_uri(uri).method(Method::POST)
 }
 
 #[ntex::test]
 async fn forwards_the_full_path_query_headers_and_body_unchanged() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
     let path = "/webhooks/contentful/entries/publish?space=abc&name=a%20b%2Fc&flag";
     let body = b"{\"title\":\"H\xc3\xa9llo  w\xc3\xb6rld\"}\n\x00\xff".to_vec();
-    let response = client()
-        .post(router.serv().url(path))
-        .header(
-            "content-type",
-            "application/vnd.contentful.management.v1+json",
-        )
-        .header("x-contentful-topic", "ContentManagement.Entry.publish")
-        .header("x-contentful-webhook-name", "Site   rebuild;  \"quoted\"")
-        .header("x-custom", "one")
-        .body(body.clone())
-        .send()
-        .await
-        .unwrap();
+    let delivered = deliver(
+        &plugin,
+        post(path)
+            .header(
+                "content-type",
+                "application/vnd.contentful.management.v1+json",
+            )
+            .header("x-contentful-topic", "ContentManagement.Entry.publish")
+            .header("x-contentful-webhook-name", "Site   rebuild;  \"quoted\"")
+            .header("x-custom", "one")
+            .header("connection", "x-hop")
+            .header("x-hop", "dropped")
+            .payload(body.clone()),
+    )
+    .await
+    .unwrap();
 
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["x-upstream"], "yes");
-    assert_eq!(response.text().await.unwrap(), r#"{"upstream":200}"#);
+    assert_eq!(delivered.status, 200);
+    assert_eq!(delivered.header("x-upstream"), Some("yes"));
+    assert_eq!(delivered.body, r#"{"upstream":200}"#);
 
     let received = upstream.only();
     assert_eq!(received.method, "POST");
@@ -215,64 +203,44 @@ async fn forwards_the_full_path_query_headers_and_body_unchanged() {
         Some("Site   rebuild;  \"quoted\"")
     );
     assert_eq!(received.header("x-custom"), Some("one"));
+    assert_eq!(received.header("x-hop"), None);
     assert_eq!(
         received.header("content-length"),
         Some(body.len().to_string().as_str())
-    );
-
-    // The GraphQL endpoint still requires a persisted document, so the delivery
-    // above cannot have gone through it.
-    let graphql = client()
-        .post(router.serv().url("/graphql"))
-        .header("content-type", "application/json")
-        .body(r#"{"query":"{ __typename }"}"#)
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        graphql.text().await.unwrap().contains("PERSISTED_DOCUMENT"),
-        "the GraphQL endpoint should refuse an operation without a document id"
     );
 }
 
 #[ntex::test]
 async fn matches_a_prefix_declared_with_a_trailing_slash() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
-    let response = client()
-        .post(router.serv().url("/webhooks/payments/adyen"))
-        .body("{}")
-        .send()
+    let delivered = deliver(&plugin, post("/webhooks/payments/adyen").payload("{}"))
         .await
         .unwrap();
 
-    assert_eq!(response.status(), 200);
+    assert_eq!(delivered.status, 200);
     assert_eq!(upstream.only().path_and_query, "/webhooks/payments/adyen");
 }
 
 #[ntex::test]
 async fn passes_upstream_client_and_server_errors_through_unchanged() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
     for status in [401_u16, 422, 500, 503] {
-        let response = client()
-            .post(router.serv().url("/webhooks/contentful"))
-            .header("x-respond-status", status.to_string())
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
+        let delivered = deliver(
+            &plugin,
+            post("/webhooks/contentful")
+                .header("x-respond-status", status.to_string())
+                .payload("{}"),
+        )
+        .await
+        .unwrap();
 
-        assert_eq!(response.status().as_u16(), status);
-        assert_eq!(response.headers()["x-upstream"], "yes");
-        assert_eq!(
-            response.text().await.unwrap(),
-            format!(r#"{{"upstream":{status}}}"#)
-        );
+        assert_eq!(delivered.status.as_u16(), status);
+        assert_eq!(delivered.header("x-upstream"), Some("yes"));
+        assert_eq!(delivered.body, format!(r#"{{"upstream":{status}}}"#));
     }
     assert_eq!(upstream.received().len(), 4);
 }
@@ -280,72 +248,64 @@ async fn passes_upstream_client_and_server_errors_through_unchanged() {
 #[ntex::test]
 async fn a_contentful_signature_verifies_at_the_upstream() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
     let delivery = contentful_delivery();
-    let mut request = client()
-        .post(router.serv().url(delivery.url))
+    let mut request = post(delivery.url)
         .header("x-test-secret", CONTENTFUL_SECRET)
         .header("x-contentful-signature", contentful_signature(&delivery))
-        .body(delivery.body);
+        .payload(delivery.body);
     for (name, value) in &delivery.headers {
         request = request.header(*name, *value);
     }
-    let response = request.send().await.unwrap();
+    let delivered = deliver(&plugin, request).await.unwrap();
 
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["x-signature-verified"], "true");
+    assert_eq!(delivered.status, 200);
+    assert_eq!(delivered.header("x-signature-verified"), Some("true"));
 }
 
 #[ntex::test]
 async fn refuses_a_body_over_the_limit_without_calling_the_upstream() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
-    let response = client()
-        .post(router.serv().url("/webhooks/contentful"))
-        .body(vec![b'x'; 1025])
-        .send()
-        .await
-        .unwrap();
+    let delivered = deliver(
+        &plugin,
+        post("/webhooks/contentful").payload(vec![b'x'; 1025]),
+    )
+    .await
+    .unwrap();
 
-    assert_eq!(response.status(), 413);
+    assert_eq!(delivered.status, 413);
     assert!(upstream.received().is_empty());
 }
 
 #[ntex::test]
 async fn answers_only_post_on_a_webhook_route() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
-    let response = client()
-        .get(router.serv().url("/webhooks/contentful"))
-        .send()
-        .await
-        .unwrap();
+    let delivered = deliver(
+        &plugin,
+        test::TestRequest::with_uri("/webhooks/contentful").method(Method::GET),
+    )
+    .await
+    .unwrap();
 
-    assert_eq!(response.status(), 405);
-    assert_eq!(response.headers()["allow"], "POST");
+    assert_eq!(delivered.status, 405);
+    assert_eq!(delivered.header("allow"), Some("POST"));
     assert!(upstream.received().is_empty());
 }
 
 #[ntex::test]
 async fn leaves_paths_that_only_share_a_prefix_alone() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
-    let response = client()
-        .post(router.serv().url("/webhooks/contentful-other"))
-        .body("{}")
-        .send()
+    assert!(deliver(&plugin, post("/webhooks/contentful-other"))
         .await
-        .unwrap();
-
-    assert!(response.headers().get("x-upstream").is_none());
+        .is_none());
+    assert!(deliver(&plugin, post("/graphql")).await.is_none());
     assert!(upstream.received().is_empty());
 }
 
@@ -354,88 +314,79 @@ async fn answers_502_when_the_upstream_is_unreachable() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
-    let manifest = manifest();
-    let router = router_for(&origin, &manifest).await;
+    let plugin = plugin(&origin);
 
-    let response = client()
-        .post(router.serv().url("/webhooks/contentful"))
-        .body("{}")
-        .send()
+    let delivered = deliver(&plugin, post("/webhooks/contentful").payload("{}"))
         .await
         .unwrap();
 
-    assert_eq!(response.status(), 502);
-}
-
-#[ntex::test]
-async fn continues_the_senders_b3_trace_upstream() {
-    let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_with(
-        &upstream.origin,
-        &manifest,
-        r#"
-telemetry:
-  tracing:
-    propagation:
-      trace_context: false
-      b3: true
-    exporters:
-      - kind: otlp
-        enabled: true
-        endpoint: http://127.0.0.1:9/v1/traces
-        protocol: http
-"#,
-    )
-    .build()
-    .start()
-    .await;
-
-    let trace_id = "463ac35c9f6413ad48485a3953bb6124";
-    let span_id = "a2fb4a1d1a96d312";
-    let response = client()
-        .post(router.serv().url("/webhooks/contentful"))
-        .header("x-b3-traceid", trace_id)
-        .header("x-b3-spanid", span_id)
-        .header("x-b3-sampled", "1")
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-
-    let received = upstream.only();
-    assert_eq!(received.header("x-b3-traceid"), Some(trace_id));
-    let span_ids: Vec<_> = received
-        .headers
-        .iter()
-        .filter(|(name, _)| name == "x-b3-spanid")
-        .collect();
-    assert_eq!(span_ids.len(), 1, "{span_ids:?}");
-    assert_ne!(
-        received.header("x-b3-spanid"),
-        Some(span_id),
-        "the upstream's parent is the gateway's span, not the sender's"
-    );
+    assert_eq!(delivered.status, 502);
 }
 
 #[ntex::test]
 async fn passes_the_senders_trace_headers_through_when_no_span_is_reported() {
     let upstream = Upstream::start();
-    let manifest = manifest();
-    let router = router_for(&upstream.origin, &manifest).await;
+    let plugin = plugin(&upstream.origin());
 
     let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-    let response = client()
-        .post(router.serv().url("/webhooks/contentful"))
-        .header("traceparent", traceparent)
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
+    let delivered = deliver(
+        &plugin,
+        post("/webhooks/contentful")
+            .header("traceparent", traceparent)
+            .payload("{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delivered.status, 200);
 
     assert_eq!(upstream.only().header("traceparent"), Some(traceparent));
+}
+
+#[test]
+fn replaces_the_senders_trace_headers_with_the_gateways_span() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "x-b3-traceid",
+        http::HeaderValue::from_static("sender-trace"),
+    );
+    headers.insert("x-b3-spanid", http::HeaderValue::from_static("sender-span"));
+    headers.insert("x-b3-sampled", http::HeaderValue::from_static("1"));
+    headers.insert("x-custom", http::HeaderValue::from_static("kept"));
+
+    let mut trace = http::HeaderMap::new();
+    trace.insert(
+        "x-b3-traceid",
+        http::HeaderValue::from_static("sender-trace"),
+    );
+    trace.insert(
+        "x-b3-spanid",
+        http::HeaderValue::from_static("gateway-span"),
+    );
+    replace_trace_headers(
+        &mut headers,
+        trace,
+        &trace_headers(false, false, true, false),
+    );
+
+    assert_eq!(headers["x-b3-traceid"], "sender-trace");
+    assert_eq!(headers.get_all("x-b3-spanid").iter().count(), 1);
+    assert_eq!(headers["x-b3-spanid"], "gateway-span");
+    assert!(headers.get("x-b3-sampled").is_none());
+    assert_eq!(headers["x-custom"], "kept");
+}
+
+#[test]
+fn keeps_the_senders_trace_headers_when_there_is_nothing_to_inject() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("traceparent", http::HeaderValue::from_static("sender"));
+
+    replace_trace_headers(
+        &mut headers,
+        http::HeaderMap::new(),
+        &trace_headers(true, false, false, false),
+    );
+
+    assert_eq!(headers["traceparent"], "sender");
 }
 
 // Contentful request verification, ported from the framework's

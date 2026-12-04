@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hive_router::{
-    config::telemetry::ClientIpHeaderConfig,
+    config::{
+        log::LoggingConfig,
+        telemetry::{tracing::TracingPropagationConfig, ClientIpHeaderConfig},
+    },
     http::{self, header, HeaderName, Method, StatusCode},
     humantime_serde,
     ntex::{
@@ -127,34 +130,18 @@ impl RouterPlugin for WebhookRoutesPlugin {
     fn on_plugin_init(payload: OnPluginInitPayload<Self>) -> OnPluginInitResult<Self> {
         let config = payload.config()?;
         let router_config = payload.router_config();
-        let routes = parse_routes(config.routes, router_config.graphql_path())?;
-        let client = reqwest::Client::builder()
-            // A redirect is the sender's to follow or not, like any other response.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.timeout)
-            .build()?;
-        let propagation = &router_config.telemetry.tracing.propagation;
-
-        payload.initialize_plugin(Self {
-            routes,
-            max_body_size: config.max_body_size,
-            client,
-            telemetry: Arc::new(TelemetryContext::from_propagation_config(
-                propagation,
-                &router_config.log,
-            )),
-            client_ip_header: router_config
+        let plugin = Self::new(
+            config,
+            router_config.graphql_path(),
+            &router_config.telemetry.tracing.propagation,
+            &router_config.log,
+            router_config
                 .telemetry
                 .client_identification
                 .ip_header
                 .clone(),
-            trace_headers: trace_headers(
-                propagation.trace_context,
-                propagation.baggage,
-                propagation.b3,
-                propagation.jaeger,
-            ),
-        })
+        )?;
+        payload.initialize_plugin(plugin)
     }
 
     fn on_http_request<'req>(
@@ -162,11 +149,7 @@ impl RouterPlugin for WebhookRoutesPlugin {
         payload: OnHttpRequestHookPayload<'req>,
     ) -> OnHttpRequestHookFuture<'req> {
         Box::pin(async move {
-            let Some(route) = self
-                .routes
-                .iter()
-                .find(|route| route.matches(payload.router_http_request.path()))
-            else {
+            let Some(route) = self.route_for(payload.router_http_request.path()) else {
                 return payload.proceed();
             };
 
@@ -189,6 +172,39 @@ impl RouterPlugin for WebhookRoutesPlugin {
 }
 
 impl WebhookRoutesPlugin {
+    fn new(
+        config: WebhookRoutesConfig,
+        graphql_path: &str,
+        propagation: &TracingPropagationConfig,
+        log: &LoggingConfig,
+        client_ip_header: Option<ClientIpHeaderConfig>,
+    ) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            // A redirect is the sender's to follow or not, like any other response.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(config.timeout)
+            .build()
+            .map_err(|error| format!("webhook HTTP client: {error}"))?;
+
+        Ok(Self {
+            routes: parse_routes(config.routes, graphql_path)?,
+            max_body_size: config.max_body_size,
+            client,
+            telemetry: Arc::new(TelemetryContext::from_propagation_config(propagation, log)),
+            client_ip_header,
+            trace_headers: trace_headers(
+                propagation.trace_context,
+                propagation.baggage,
+                propagation.b3,
+                propagation.jaeger,
+            ),
+        })
+    }
+
+    fn route_for(&self, path: &str) -> Option<&Route> {
+        self.routes.iter().find(|route| route.matches(path))
+    }
+
     async fn handle(&self, route: &Route, request: &HttpRequest, body: Payload) -> Response {
         request
             .extensions_mut()
@@ -230,17 +246,9 @@ impl WebhookRoutesPlugin {
         span.record_body_size(body.len());
 
         let mut headers = forwarded_headers(request.headers());
-        // Without a span to report there is nothing to inject, and the sender's
-        // own trace headers then go upstream as they came, so its trace still
-        // reaches the upstream's.
         let mut trace = http::HeaderMap::new();
         span.in_scope(|| self.telemetry.inject_context_into_http_headers(&mut trace));
-        if !trace.is_empty() {
-            for name in &self.trace_headers {
-                headers.remove(*name);
-            }
-            headers.extend(trace);
-        }
+        replace_trace_headers(&mut headers, trace, &self.trace_headers);
 
         let url = upstream_url(&route.origin, request.path(), request.query_string());
         let upstream = match self
@@ -352,6 +360,19 @@ fn trace_headers(trace_context: bool, baggage: bool, b3: bool, jaeger: bool) -> 
         names.push("uber-trace-id");
     }
     names
+}
+
+/// Replace the sender's trace headers with the gateway's own span. Without a
+/// span to report there is nothing to inject, and the sender's headers then go
+/// upstream as they came, so its trace still reaches the upstream's.
+fn replace_trace_headers(headers: &mut http::HeaderMap, trace: http::HeaderMap, replaced: &[&str]) {
+    if trace.is_empty() {
+        return;
+    }
+    for name in replaced {
+        headers.remove(*name);
+    }
+    headers.extend(trace);
 }
 
 fn upstream_url(origin: &str, path: &str, query: &str) -> String {

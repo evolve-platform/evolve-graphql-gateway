@@ -36,15 +36,10 @@ serde = { version = "1", features = ["derive"] }
 tracing-opentelemetry = "0.33.0"
 
 [dev-dependencies]
-# Hive Router's own end-to-end test kit, from the same tag as the router: it
-# boots the router in-process with a given config and plugin registry.
-e2e = { git = "https://github.com/graphql-hive/router", tag = "hive-router/v0.3.19" }
-axum = "0.8.9"
+# The versions hive-router already builds, so the tests add no crates of their own.
 hex = "0.4"
 hmac = "0.12"
 sha2 = "0.10"
-tempfile = "3"
-tokio = { version = "1", features = ["full"] }
 
 [profile.release]
 # The image ships one binary and pulls in the whole router; trading build time
