@@ -427,8 +427,12 @@ need to release outside that flow.
 Images are built on native amd64 and arm64 [Namespace](https://namespace.so)
 runners and joined into one manifest — no QEMU, which the Rust compile is far too
 slow under. arm64 is required, not optional: it is what developers pull on Apple
-silicon, so CI builds and boots both architectures on every PR and the release
-fails if the published manifest is missing either one.
+silicon, so CI builds and boots both architectures on every push to `main`, on
+every tag and on the release PR, and the release fails if the published manifest
+is missing either one. An ordinary PR builds and boots amd64 only, which keeps
+its run about twice as short. Label a PR `arm64` to build both from its next
+push on — worth it for a dependency, toolchain or base-image bump, which is
+where an aarch64 break comes from.
 
 ## Migrating from the in-repo `backend/services/graphql-gateway`
 
