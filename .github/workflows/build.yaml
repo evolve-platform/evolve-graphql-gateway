@@ -56,9 +56,14 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  # Both architectures are built and booted natively. arm64 is not optional
-  # here: it is what developers run locally on Apple silicon, so an aarch64
-  # build or runtime break has to fail a PR rather than surface at release time.
+  # Both architectures are built and booted natively on main, on tags and on
+  # release PRs; an ordinary PR builds amd64 only. arm64 is what developers run
+  # on Apple silicon, so an aarch64 build or runtime break still fails before
+  # anything is released: on the merge to main, which publishes nothing unless
+  # both legs boot, and on the release PR that the tag comes from. The arm64
+  # leg is the slowest of the run, so leaving it out of a PR roughly halves
+  # its wall time. A PR that bumps dependencies, the toolchain or the base
+  # image is where an aarch64 break comes from: label it `arm64`.
   #
   # One native Namespace runner per architecture, so each leg's Remote Builder
   # is already the right architecture and no QEMU is involved — the Rust compile
@@ -77,11 +82,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-          - platform: linux/arm64
-            arch: arm64
+        # A PR labelled `arm64` builds both too, from its next push on.
+        arch: ${{ fromJSON(github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && !contains(github.event.pull_request.labels.*.name, 'arm64') && '["amd64"]' || '["amd64","arm64"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -261,7 +263,7 @@ jobs:
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
-          platforms: ${{ matrix.platform }}
+          platforms: linux/${{ matrix.arch }}
           # Keep the leg single-manifest so push-by-digest yields one digest to
           # hand to the merge job.
           provenance: false
