@@ -1,3 +1,0 @@
-kind: Added
-body: 'Webhook routes: set WEBHOOK_ROUTES to forward POSTs under a path prefix to an upstream origin, with the full path, query string, headers and raw body unchanged so provider signatures verify upstream. Bodies over WEBHOOK_MAX_BODY_SIZE (2 MiB) get a 413; WEBHOOK_TIMEOUT (30s) bounds the upstream call. No GraphQL or persisted-document handling applies to these requests.'
-time: 2026-12-03T12:00:00.000000+01:00
