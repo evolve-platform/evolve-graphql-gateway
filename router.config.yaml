@@ -198,24 +198,6 @@ headers:
           default: "127.0.0.1"
 
 plugins:
-  # Forwards webhook deliveries (a CMS publish, a payment notification) to the
-  # service that verifies and handles them, outside the GraphQL pipeline: the
-  # full path and query string, the headers and the raw body arrive upstream
-  # unchanged, so a provider's signature still verifies there.
-  #
-  # WEBHOOK_ROUTES is a JSON array string — valid YAML flow sequence — of
-  # {"path_prefix": ..., "origin": ...} objects, e.g.
-  # '[{"path_prefix":"/webhooks/contentful","origin":"https://content.internal"}]'.
-  # A prefix matches itself and every path below it, POST only. The default of
-  # no routes forwards nothing.
-  webhook_routes:
-    enabled: true
-    config:
-      routes: ${WEBHOOK_ROUTES:-[]}
-      # In bytes; a larger body gets a 413. The default is 2 MiB.
-      max_body_size: ${WEBHOOK_MAX_BODY_SIZE:-2097152}
-      timeout: ${WEBHOOK_TIMEOUT:-30s}
-
   # Ports the @labdigital/federated-token gateway behaviour. The wire format
   # between gateway and subgraphs is byte-compatible with the Node library.
   federated_token:
